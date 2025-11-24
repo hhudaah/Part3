@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Dubai Traffic Incidents — Interactive Dashboard</title>
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+
+  <style>
+    body {
+      margin: 20px;
+      font-family: system-ui, "Segoe UI", sans-serif;
+      background: #fafafa;
+      color: #222;
+    }
+
+    h1 { font-size: 26px; margin-bottom: 10px; }
+
+    .instructions {
+      margin-bottom: 20px;
+      color: #555;
+      font-size: 15px;
+    }
+
+    #resetBtn {
+      padding: 8px 16px;
+      background: #0072B2;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      margin-bottom: 30px;
+      font-size: 14px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 30px;
+      width: 100%;
+      max-width: 1600px;
+      margin: 0 auto;
+    }
+
+    .panel {
+      background: white;
+      height: 430px;
+      border-radius: 12px;
+      padding: 18px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.10);
+    }
+
+    .panel.full {
+      grid-column: 1 / 3;
+      height: 460px;
+    }
+
+    h2 {
+      margin-bottom: 10px;
+      font-size: 17px;
+      font-weight: 600;
+    }
+
+    svg { width: 100%; height: calc(100% - 40px); }
+
+    #tooltip {
+      position: absolute;
+      background: white;
+      padding: 6px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+      box-shadow: 0 0 6px rgba(0,0,0,0.15);
+      pointer-events: none;
+      display: none;
+      z-index: 10;
+    }
+  </style>
+</head>
+
+<body>
+
+<h1>Dubai Traffic Incidents — Dashboard</h1>
+
+<p class="instructions">
+  Vega-Lite–style crossfiltering:<br>
+  A filters B+C • B filters A+C • C filters A+B.  
+  Everything fades smoothly — nothing disappears.
+</p>
+
+<button id="resetBtn">Reset Filters</button>
+
+<div id="tooltip"></div>
+
+<div class="layout">
+
+  <div class="panel">
+    <h2>A) Polar Area Chart (Hour)</h2>
+    <svg id="polar"></svg>
+  </div>
+
+  <div class="panel">
+    <h2>B) Force Layout (Type)</h2>
+    <svg id="force"></svg>
+  </div>
+
+  <div class="panel full">
+    <h2>C) Stacked Bar Chart (Type × Hour)</h2>
+    <svg id="stacked"></svg>
+  </div>
+
+</div>
+
+<script>
+/* ======================================
+   GLOBAL STATE
+====================================== */
+let selectedHour = null;
+let selectedType = null;
+
+const tooltip = d3.select("#tooltip");
+const parseDT = d3.timeParse("%d/%m/%Y %H:%M:%S");
+
+const palette = [
+  "#332288","#88CCEE","#44AA99","#117733",
+  "#999933","#DDCC77","#CC6677","#882255",
+  "#AA4499","#661100"
+];
+
+let baseData = null;
+let polarSlices = null;
+let forceCircles = null;
+let stackedRects = null;
+
+/* ======================================
+   LOAD DATA (LOCAL accidents.csv)
+====================================== */
+d3.csv("accidents.csv").then(raw => {
+
+  const data = raw.map(d => {
+    const dt = parseDT(d.acci_time);
+    if (!dt) return null;
+    return {
+      hour: dt.getHours(),
+      type: d.acci_name,
+      lon: +d.acci_x,
+      lat: +d.acci_y
+    };
+  }).filter(d => d && !isNaN(d.lon) && !isNaN(d.lat));
+
+  baseData = data;
+
+  // Top 8 types + Other
+  const freq = Array.from(
+    d3.rollup(data, v => v.length, d => d.type),
+    ([type, count]) => ({ type, count })
+  ).sort((a,b) => b.count - a.count);
+
+  const topTypes = freq.slice(0, 8).map(d => d.type);
+  const other = "Other";
+
+  data.forEach(d => d.typeNorm = topTypes.includes(d.type) ? d.type : other);
+
+  const allTypes = [...new Set(data.map(d => d.typeNorm))];
+  const color = d3.scaleOrdinal().domain(allTypes).range(palette);
+
+  buildPolar(data);
+  buildForce(data, allTypes, color);
+  buildStacked(data, allTypes, color);
+
+  // Initial sync
+  updateAll();
+});
+
+/* ======================================
+   A) POLAR AREA CHART
+====================================== */
+function buildPolar(data) {
+
+  const svg = d3.select("#polar");
+  const w = svg.node().getBoundingClientRect().width;
+  const h = svg.node().getBoundingClientRect().height;
+  const R = Math.min(w, h) / 2 - 40;
+
+  const g = svg.append("g")
+    .attr("transform", `translate(${w/2},${h/2})`);
+
+  const hours = d3.range(24);
+  const counts = d3.rollup(data, v => v.length, d => d.hour);
+  const values = hours.map(hh => ({ hour: hh, value: counts.get(hh) || 0 }));
+
+  const r = d3.scaleLinear()
+    .domain([0, d3.max(values, d => d.value)])
+    .range([20, R]);
+
+  const a = d3.scaleLinear()
+    .domain([0, 24])
+    .range([0, Math.PI * 2]);
+
+  const arc = d3.arc()
+    .innerRadius(0)
+    .outerRadius(d => r(d.value))
+    .startAngle(d => a(d.hour))
+    .endAngle(d => a(d.hour + 1));
+
+  polarSlices = g.selectAll("path")
+    .data(values)
+    .join("path")
+    .attr("d", arc)
+    .attr("fill", (d, i) => palette[i % palette.length])
+    .style("cursor", "pointer")
+    .on("mousemove", (e, d) => {
+      tooltip.style("display", "block")
+        .style("left", (e.pageX + 10) + "px")
+        .style("top", (e.pageY - 10) + "px")
+        .html(`Hour: <b>${d.hour}:00</b><br>Accidents: ${d.value}`);
+    })
+    .on("mouseout", () => tooltip.style("display", "none"))
+    .on("click", (e, d) => {
+      // Toggle hour filter (keep type)
+      if (selectedHour === d.hour) {
+        selectedHour = null;
+      } else {
+        selectedHour = d.hour;
+      }
+      updateAll();
+    });
+}
+
+/* ======================================
+   B) FORCE LAYOUT (TYPE)
+====================================== */
+function buildForce(data, allTypes, color) {
+
+  const svg = d3.select("#force");
+  const w = svg.node().getBoundingClientRect().width;
+  const h = svg.node().getBoundingClientRect().height;
+
+  const nodes = allTypes.map(t => ({
+    id: t,
+    count: data.filter(d => d.typeNorm === t).length
+  }));
+
+  const g = svg.append("g");
+
+  forceCircles = g.selectAll("circle")
+    .data(nodes)
+    .join("circle")
+    .attr("r", d => Math.sqrt(d.count))
+    .attr("fill", (d, i) => palette[i % palette.length])
+    .attr("stroke", "white")
+    .attr("stroke-width", 1.4)
+    .style("cursor", "pointer")
+    .on("mousemove", (e, d) => {
+      tooltip.style("display", "block")
+        .style("left", (e.pageX + 10) + "px")
+        .style("top", (e.pageY - 10) + "px")
+        .html(`Type: <b>${d.id}</b><br>Accidents: ${d.count}`);
+    })
+    .on("mouseout", () => tooltip.style("display", "none"))
+    .on("click", (e, d) => {
+      // Toggle type filter (keep hour)
+      if (selectedType === d.id) {
+        selectedType = null;
+      } else {
+        selectedType = d.id;
+      }
+      updateAll();
+    });
+
+  const sim = d3.forceSimulation(nodes)
+    .force("center", d3.forceCenter(w/2, h/2))
+    .force("charge", d3.forceManyBody().strength(12))
+    .force("collide", d3.forceCollide(d => Math.sqrt(d.count) + 3))
+    .on("tick", () => {
+      forceCircles
+        .attr("cx", d => d.x)
+        .attr("cy", d => d.y);
+    });
+}
+
+/* ======================================
+   C) STACKED BAR CHART (TYPE × HOUR)
+   – Alignment tweaked (centered) & animated
+====================================== */
+function buildStacked(data, allTypes, color) {
+
+  const svg = d3.select("#stacked");
+  const w = svg.node().getBoundingClientRect().width;
+  const h = svg.node().getBoundingClientRect().height;
+
+  const margin = { top: 20, right: 20, bottom: 40, left: 60 };
+  const innerW = w - margin.left - margin.right;
+  const innerH = h - margin.top - margin.bottom;
+
+  const g = svg.append("g")
+    .attr("transform", `translate(${margin.left},${margin.top})`);
+
+  const hours = d3.range(24);
+
+  const grouped = {};
+  hours.forEach(hh => grouped[hh] = { hour: hh });
+  data.forEach(d => {
+    grouped[d.hour][d.typeNorm] = (grouped[d.hour][d.typeNorm] || 0) + 1;
+  });
+
+  const rows = hours.map(hh => grouped[hh]);
+
+  const stack = d3.stack().keys(allTypes);
+  const series = stack(rows);
+
+  // ⭐ Alignment tweaked here (centered)
+  const xHours = d3.scaleBand()
+    .domain(hours)
+    .range([0, innerW])
+    .paddingInner(0.2)
+    .paddingOuter(0.1)
+    .align(0.5);
+
+  const y = d3.scaleLinear()
+    .domain([0, d3.max(rows, r => d3.sum(allTypes, t => r[t] || 0))])
+    .nice()
+    .range([innerH, 0]);
+
+  g.append("g")
+    .attr("transform", `translate(0,${innerH})`)
+    .call(d3.axisBottom(xHours).tickValues([0,4,8,12,16,20]));
+
+  g.append("g").call(d3.axisLeft(y));
+
+  const layerGroups = g.selectAll("g.layer")
+    .data(series, d => d.key)
+    .join("g")
+    .attr("class", "layer")
+    .attr("fill", d => color(d.key));
+
+  const rects = layerGroups.selectAll("rect")
+    .data(d => d.map(seg => ({ seg, type: d.key })))
+    .join("rect")
+    .attr("x", d => xHours(d.seg.data.hour))
+    .attr("width", xHours.bandwidth())
+    // start from baseline for animation
+    .attr("y", innerH)
+    .attr("height", 0)
+    .style("cursor", "pointer")
+    .on("mousemove", (e, d) => {
+      const hour = d.seg.data.hour;
+      const count = d.seg[1] - d.seg[0];
+      tooltip.style("display", "block")
+        .style("left", (e.pageX + 10) + "px")
+        .style("top", (e.pageY - 10) + "px")
+        .html(
+          `Hour: <b>${hour}:00</b><br>` +
+          `Type: <b>${d.type}</b><br>` +
+          `Accidents: ${count}`
+        );
+    })
+    .on("mouseout", () => tooltip.style("display", "none"))
+    .on("click", (e, d) => {
+      const hour = d.seg.data.hour;
+      const type = d.type;
+      // Toggle (hour,type) pair
+      if (selectedHour === hour && selectedType === type) {
+        selectedHour = null;
+        selectedType = null;
+      } else {
+        selectedHour = hour;
+        selectedType = type;
+      }
+      updateAll();
+    });
+
+  // Animation for stacked bars
+  rects.transition()
+    .duration(800)
+    .attr("y", d => y(d.seg[1]))
+    .attr("height", d => y(d.seg[0]) - y(d.seg[1]));
+
+  stackedRects = rects;
+}
+
+/* ======================================
+   UPDATE ALL VIEWS (CROSSFILTER)
+====================================== */
+function updateAll() {
+  if (!baseData) return;
+
+  // Filtered subset
+  const filtered = baseData.filter(d =>
+    (selectedHour === null || d.hour === selectedHour) &&
+    (selectedType === null || d.typeNorm === selectedType)
+  );
+
+  const hourCounts = d3.rollup(filtered, v => v.length, d => d.hour);
+  const typeCounts = d3.rollup(filtered, v => v.length, d => d.typeNorm);
+
+  // === POLAR ===
+  if (polarSlices) {
+    polarSlices.attr("opacity", d => {
+      if (selectedHour === null && selectedType === null) return 1;
+      const c = hourCounts.get(d.hour) || 0;
+      return c > 0 ? 1 : 0.12;
+    });
+  }
+
+  // === FORCE ===
+  if (forceCircles) {
+    forceCircles.attr("opacity", d => {
+      if (selectedHour === null && selectedType === null) return 1;
+      const c = typeCounts.get(d.id) || 0;
+      return c > 0 ? 1 : 0.12;
+    });
+  }
+
+  // === STACKED BARS ===
+  if (stackedRects) {
+    stackedRects.attr("opacity", d => {
+      const hour = d.seg.data.hour;
+      const type = d.type;
+
+      if (selectedHour === null && selectedType === null) return 1;
+      if (selectedHour !== null && selectedType !== null) {
+        return (hour === selectedHour && type === selectedType) ? 1 : 0.12;
+      }
+      if (selectedHour !== null) {
+        return hour === selectedHour ? 1 : 0.12;
+      }
+      if (selectedType !== null) {
+        return type === selectedType ? 1 : 0.12;
+      }
+      return 1;
+    });
+  }
+}
+
+/* ======================================
+   RESET BUTTON
+====================================== */
+document.getElementById("resetBtn").addEventListener("click", () => {
+  selectedHour = null;
+  selectedType = null;
+  updateAll();
+});
+</script>
+
+</body>
+</html>
